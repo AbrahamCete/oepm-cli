@@ -1,0 +1,162 @@
+// Package safe provides terminal, wire, and error-text sanitization helpers.
+package safe
+
+import (
+	"bytes"
+	"fmt"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// IsInvisibleFormatRune reports Unicode formatting runes that can hide or reorder text.
+func IsInvisibleFormatRune(r rune) bool {
+	return r == 0x061c ||
+		r == 0x200b || r == 0x200c || r == 0x200d ||
+		r == 0x200e || r == 0x200f ||
+		(r >= 0x202a && r <= 0x202e) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0xfeff
+}
+
+// IsDisplayControlRune reports DEL, C0/C1 controls, BiDi controls, zero-width format
+// runes, and Unicode line/paragraph separators that must never reach a terminal raw.
+func IsDisplayControlRune(r rune) bool {
+	return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+		IsInvisibleFormatRune(r) ||
+		r == 0x2028 || r == 0x2029
+}
+
+// HasInvalidInput reports invalid UTF-8, control characters, or BiDi/invisible format runes.
+func HasInvalidInput(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || IsInvisibleFormatRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsEffectivelyEmpty reports whether s has no visible content after folding whitespace,
+// controls, and invisible format runes.
+func IsEffectivelyEmpty(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || IsInvisibleFormatRune(r) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// SanitizeText removes ANSI escape sequences, controls, C1, BiDi, and line separators.
+// Tabs and newlines are folded to single spaces for single-line human output.
+func SanitizeText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	runes := []rune(s)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if r == 0x1b {
+			if i+1 < len(runes) {
+				next := runes[i+1]
+				if next == '[' {
+					i += 2
+					for i < len(runes) && (runes[i] < 0x40 || runes[i] > 0x7e) {
+						i++
+					}
+					continue
+				}
+				if next == ']' {
+					i += 2
+					for i < len(runes) {
+						if runes[i] == 0x07 {
+							break
+						}
+						if runes[i] == 0x1b && i+1 < len(runes) && runes[i+1] == '\\' {
+							i++
+							break
+						}
+						i++
+					}
+					continue
+				}
+				i++
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			if r == '\t' || r == '\n' || r == '\r' {
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		if IsInvisibleFormatRune(r) || r == 0x2028 || r == 0x2029 {
+			continue
+		}
+		if r == utf8.RuneError {
+			if _, size := utf8.DecodeRuneInString(string(r)); size == 0 {
+				continue
+			}
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// WireEscapeJSON escapes display-control runes that JSON allows raw (DEL, C1, BiDi,
+// zero-width format runes, U+2028/U+2029) as \uXXXX sequences in an already-encoded
+// JSON byte stream. String bytes remain semantically identical after decoding.
+func WireEscapeJSON(raw []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRune(raw[i:])
+		if r != utf8.RuneError && IsDisplayControlRune(r) && (r >= 0x80 || r == 0x7f) {
+			fmt.Fprintf(&out, "\\u%04x", r)
+		} else {
+			out.Write(raw[i : i+size])
+		}
+		i += size
+	}
+	return out.Bytes()
+}
+
+var (
+	bearerRe    = regexp.MustCompile(`(?i)(bearer)([ \t]+)([^\s"',;<>]+)`)
+	authHeader  = regexp.MustCompile(`(?i)(authorization)([ \t]*:[ \t]*)([^\r\n]+)`)
+	urlRe       = regexp.MustCompile(`(?i)\b(?:https?|ftp)://[^\s"'<>]+`)
+	userinfoRe  = regexp.MustCompile(`[A-Za-z0-9._%+\-]+:[^/\s@]+@`)
+	assignSecRe = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|apikey|api_key|access_token)([ \t]*[:=][ \t]*)([^\s"',;&]+)`)
+)
+
+// Redact strips BiDi/control runes and then removes URLs, credentials, Authorization
+// headers, and Bearer tokens from diagnostic text.
+func Redact(s string) string {
+	cleaned := SanitizeText(s)
+	cleaned = authHeader.ReplaceAllString(cleaned, "$1$2[REDACTED]")
+	cleaned = bearerRe.ReplaceAllString(cleaned, "$1$2[REDACTED]")
+	cleaned = urlRe.ReplaceAllString(cleaned, "[REDACTED_URL]")
+	cleaned = userinfoRe.ReplaceAllString(cleaned, "[REDACTED]@")
+	cleaned = assignSecRe.ReplaceAllString(cleaned, "$1$2[REDACTED]")
+	return cleaned
+}
+
+// BoundRedacted redacts s and truncates it to at most max bytes (rune-safe).
+func BoundRedacted(s string, max int) string {
+	red := Redact(s)
+	if max <= 0 || len(red) <= max {
+		return red
+	}
+	if max > 3 {
+		return red[:max-3] + "..."
+	}
+	return red[:max]
+}
