@@ -29,9 +29,10 @@ const (
 	maxRequestIDBytes           = 1024 // Maximum raw JSON-RPC wire id token bytes
 	maxConcurrentToolCalls      = 4
 	maxInflightToolCalls        = 16
-	defaultToolTimeout          = 25 * time.Second
-	eofDrainTimeout             = 5 * time.Second
+	defaultToolTimeout          = oepm.DefaultTimeout
+	eofDrainTimeout             = defaultToolTimeout + 5*time.Second // piped one-shot calls keep their response
 	defaultWriteProgressTimeout = 5 * time.Second
+	writeChunkBytes             = 32 << 10 // unit of forward progress for the write watchdog
 	defaultWriteShutdownTimeout = 150 * time.Millisecond
 	writerQueueCapacity         = maxInflightToolCalls + 16
 	maxJSONValidationDepth      = 64
@@ -74,11 +75,12 @@ func (b *boundedEscapeBuffer) Write(p []byte) (int, error) {
 	origLen := len(p)
 	for len(p) > 0 {
 		r, size := utf8.DecodeRune(p)
-		if safe.IsDisplayControlRune(r) && (r >= 0x80 || r == 0x7f) {
-			if b.buf.Len()+6 > b.limit {
+		if safe.NeedsWireEscape(r) {
+			esc := safe.JSONEscapeRune(r)
+			if b.buf.Len()+len(esc) > b.limit {
 				return 0, errFrameTooLarge
 			}
-			fmt.Fprintf(&b.buf, "\\u%04x", r)
+			b.buf.WriteString(esc)
 		} else {
 			if b.buf.Len()+size > b.limit {
 				return 0, errFrameTooLarge
@@ -91,11 +93,7 @@ func (b *boundedEscapeBuffer) Write(p []byte) (int, error) {
 }
 
 func boundErrorMessage(msg string) string {
-	red := safe.BoundRedacted(msg, maxErrorMessageBytes)
-	if len(red) <= maxErrorMessageBytes {
-		return red
-	}
-	return red[:maxErrorMessageBytes]
+	return safe.BoundRedacted(msg, maxErrorMessageBytes)
 }
 
 type readEvent struct {
@@ -330,14 +328,21 @@ func serveStdio(ctx context.Context, client *oepm.Client, version string, stdin 
 
 	processFrame := func(frame outboundFrame) {
 		skip := frame.canceled != nil && frame.canceled.Load()
-		if !skip && getWriteErr() == nil {
+		rest := frame.payload
+		if skip {
+			rest = nil
+		}
+		// The watchdog is re-armed per chunk, so it measures progress and not frame size.
+		for len(rest) > 0 && getWriteErr() == nil {
+			chunk := rest[:min(len(rest), writeChunkBytes)]
+			rest = rest[len(chunk):]
 			started := false
 			select {
 			case writeStart <- struct{}{}:
 				started = true
 			case <-sessionCtx.Done():
 			}
-			if err := writeFull(stdout, frame.payload); err != nil {
+			if err := writeFull(stdout, chunk); err != nil {
 				setWriteErr(err)
 				sessionCancel()
 			}

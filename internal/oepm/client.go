@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	defaultHTTPTimeout   = 25 * time.Second
+	defaultHTTPTimeout   = DefaultTimeout
 	defaultRetryDelay    = 400 * time.Millisecond
 	maxRetryAfterSecs    = 5
 	maxRetryAfterDelay   = time.Duration(maxRetryAfterSecs) * time.Second
@@ -335,6 +335,10 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 		if req.URL.User != nil {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect contained credentials (blocked)"}}
 		}
+		// 301, 302, and 303 turn a POST into a bodyless GET, which is a different query.
+		if len(via) > 0 && via[0].Method != req.Method {
+			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect changed the request method (blocked)"}}
+		}
 		if req.URL.Fragment != "" {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect contained fragment (blocked)"}}
 		}
@@ -490,21 +494,15 @@ func sameApprovedRedirectQuery(initURL, targetURL *url.URL) bool {
 	return true
 }
 
-type retryKind int
-
-const (
-	retryNone retryKind = iota
-	retry503
-	retryNetwork
-)
-
 type requestSpec struct {
-	method        string
-	actionPath    string
-	query         url.Values
-	body          []byte
-	actionName    string
-	allowNetRetry bool
+	method     string
+	actionPath string
+	query      url.Values
+	body       []byte
+	actionName string
+	// lookup marks routes that address one entity, where HTTP 404 means "not found".
+	// Elsewhere a 404 means the route itself is gone, which is an upstream failure.
+	lookup bool
 }
 
 func (c *Client) doRequest(ctx context.Context, spec requestSpec) ([]byte, error) {
@@ -531,7 +529,7 @@ func (c *Client) doRequest(ctx context.Context, spec requestSpec) ([]byte, error
 		if attempt > 0 && wireAttempts.Load() >= 2 {
 			return nil, lastErr
 		}
-		body, kind, wait, err := c.doSingle(tracedCtx, endpoint, spec)
+		body, retry, wait, err := c.doSingle(tracedCtx, endpoint, spec)
 		if err == nil {
 			return body, nil
 		}
@@ -543,10 +541,7 @@ func (c *Client) doRequest(ctx context.Context, spec requestSpec) ([]byte, error
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if attempt > 0 || kind == retryNone {
-			return nil, err
-		}
-		if kind == retryNetwork && !spec.allowNetRetry {
+		if attempt > 0 || !retry {
 			return nil, err
 		}
 		if wireAttempts.Load() >= 2 {
@@ -574,14 +569,15 @@ func (c *Client) doRequest(ctx context.Context, spec requestSpec) ([]byte, error
 	return nil, lastErr
 }
 
-func (c *Client) doSingle(ctx context.Context, endpoint string, spec requestSpec) ([]byte, retryKind, time.Duration, error) {
+// doSingle performs one attempt. Only HTTP 503 with an acceptable Retry-After is retryable.
+func (c *Client) doSingle(ctx context.Context, endpoint string, spec requestSpec) (body []byte, retry bool, wait time.Duration, err error) {
 	var bodyReader io.Reader
 	if spec.body != nil {
 		bodyReader = bytes.NewReader(spec.body)
 	}
 	req, err := http.NewRequestWithContext(ctx, spec.method, endpoint, bodyReader)
 	if err != nil {
-		return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("failed to build request for %s", spec.actionName)}}
+		return nil, false, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("failed to build request for %s", spec.actionName)}}
 	}
 	req.Header.Set("Accept", "application/json, text/plain;q=0.9")
 	req.Header.Set("User-Agent", UserAgent)
@@ -591,36 +587,36 @@ func (c *Client) doSingle(ctx context.Context, endpoint string, spec requestSpec
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, retryNone, -1, ctx.Err()
+			return nil, false, -1, ctx.Err()
 		}
 		var nr *nonRetryableError
 		if errors.As(err, &nr) {
-			return nil, retryNone, -1, nr
+			return nil, false, -1, nr
 		}
 		if isMalformedRedirectError(err) {
-			return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("upstream returned malformed redirect target on %s", spec.actionName)}}
+			return nil, false, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("upstream returned malformed redirect target on %s", spec.actionName)}}
 		}
 		if isPermanentTLSError(err) {
-			return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("TLS verification failed fetching %s", spec.actionName)}}
+			return nil, false, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("TLS verification failed fetching %s", spec.actionName)}}
 		}
 		if isPermanentEncodingError(err) {
-			return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("invalid compressed response fetching %s", spec.actionName)}}
+			return nil, false, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("invalid compressed response fetching %s", spec.actionName)}}
 		}
 		if !isTransientTransportError(err) {
-			return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("transport protocol error fetching %s", spec.actionName)}}
+			return nil, false, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("transport protocol error fetching %s", spec.actionName)}}
 		}
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil, retryNone, -1, context.DeadlineExceeded
+			return nil, false, -1, context.DeadlineExceeded
 		}
-		return nil, retryNetwork, 0, &UpstreamError{Message: fmt.Sprintf("network error fetching %s", spec.actionName)}
+		return nil, false, -1, &UpstreamError{Message: fmt.Sprintf("network error fetching %s", spec.actionName)}
 	}
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
 	case http.StatusForbidden, http.StatusTooManyRequests:
 		raHint, _, _, _ := parseRetryAfterHeaders(resp.Header.Values("Retry-After"), c.nowFunc())
-		return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{
+		return nil, false, -1, &nonRetryableError{err: &UpstreamError{
 			StatusCode: resp.StatusCode,
 			Blocked:    true,
 			RetryAfter: raHint,
@@ -629,7 +625,7 @@ func (c *Client) doSingle(ctx context.Context, endpoint string, spec requestSpec
 	case http.StatusServiceUnavailable:
 		raHint, wait, ok, present := parseRetryAfterHeaders(resp.Header.Values("Retry-After"), c.nowFunc())
 		if !ok {
-			return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{
+			return nil, false, -1, &nonRetryableError{err: &UpstreamError{
 				StatusCode: resp.StatusCode,
 				RetryAfter: raHint,
 				Message:    fmt.Sprintf("OEPM service unavailable on %s (HTTP 503)", spec.actionName),
@@ -638,27 +634,33 @@ func (c *Client) doSingle(ctx context.Context, endpoint string, spec requestSpec
 		if !present {
 			wait = 0 // caller replaces 0 with default retryDelay
 		}
-		return nil, retry503, wait, &UpstreamError{
+		return nil, true, wait, &UpstreamError{
 			StatusCode: resp.StatusCode,
 			RetryAfter: raHint,
 			Message:    fmt.Sprintf("OEPM service unavailable on %s (HTTP 503)", spec.actionName),
 		}
 	case http.StatusNotFound:
-		return nil, retryNone, -1, &nonRetryableError{err: &NotFoundError{Message: fmt.Sprintf("OEPM resource not found for %s (HTTP 404)", spec.actionName)}}
+		if !spec.lookup {
+			return nil, false, -1, &nonRetryableError{err: &UpstreamError{
+				StatusCode: resp.StatusCode,
+				Message:    fmt.Sprintf("OEPM route for %s is unavailable (HTTP 404)", spec.actionName),
+			}}
+		}
+		return nil, false, -1, &nonRetryableError{err: &NotFoundError{Message: fmt.Sprintf("OEPM resource not found for %s (HTTP 404)", spec.actionName)}}
 	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
-		return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{
+		return nil, false, -1, &nonRetryableError{err: &UpstreamError{
 			StatusCode: resp.StatusCode,
 			Message:    fmt.Sprintf("OEPM upstream server error on %s (HTTP %d)", spec.actionName, resp.StatusCode),
 		}}
 	}
 	if resp.StatusCode == http.StatusBadRequest {
-		return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{
+		return nil, false, -1, &nonRetryableError{err: &UpstreamError{
 			StatusCode: resp.StatusCode,
 			Message:    fmt.Sprintf("OEPM rejected request for %s (HTTP 400)", spec.actionName),
 		}}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{
+		return nil, false, -1, &nonRetryableError{err: &UpstreamError{
 			StatusCode: resp.StatusCode,
 			Message:    fmt.Sprintf("OEPM returned unexpected HTTP %d on %s", resp.StatusCode, spec.actionName),
 		}}
@@ -667,51 +669,40 @@ func (c *Client) doSingle(ctx context.Context, endpoint string, spec requestSpec
 	body, exceeded, err := readBoundedBody(resp.Body, maxResponseBytes, resp.ContentLength)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, retryNone, -1, ctx.Err()
+			return nil, false, -1, ctx.Err()
 		}
 		if isPermanentEncodingError(err) || isPermanentTLSError(err) || resp.Uncompressed || resp.Header.Get("Content-Encoding") != "" {
-			return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("corrupt compressed response body for %s", spec.actionName)}}
+			return nil, false, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("corrupt compressed response body for %s", spec.actionName)}}
 		}
 		if !isTransientTransportError(err) {
-			return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("corrupt or unreadable response body for %s", spec.actionName)}}
+			return nil, false, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("corrupt or unreadable response body for %s", spec.actionName)}}
 		}
-		return nil, retryNetwork, 0, &UpstreamError{Message: fmt.Sprintf("interrupted response reading %s", spec.actionName)}
+		return nil, false, -1, &UpstreamError{Message: fmt.Sprintf("interrupted response reading %s", spec.actionName)}
 	}
 	if exceeded {
-		return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("OEPM response for %s exceeded %d-byte safety limit", spec.actionName, maxResponseBytes)}}
+		return nil, false, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("OEPM response for %s exceeded %d-byte safety limit", spec.actionName, maxResponseBytes)}}
 	}
 	if !utf8.Valid(body) {
-		return nil, retryNone, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("OEPM response for %s contained invalid UTF-8", spec.actionName)}}
+		return nil, false, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("OEPM response for %s contained invalid UTF-8", spec.actionName)}}
 	}
-	return body, retryNone, 0, nil
+	return body, false, 0, nil
 }
 
 func (c *Client) getJSON(ctx context.Context, actionPath string, query url.Values, actionName string) ([]byte, error) {
-	body, err := c.doRequest(ctx, requestSpec{
-		method:        http.MethodGet,
-		actionPath:    actionPath,
-		query:         query,
-		actionName:    actionName,
-		allowNetRetry: true,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return body, nil
+	return c.fetch(ctx, requestSpec{method: http.MethodGet, actionPath: actionPath, query: query, actionName: actionName})
+}
+
+// lookupJSON is getJSON for single-entity routes, where HTTP 404 maps to NotFoundError.
+func (c *Client) lookupJSON(ctx context.Context, actionPath string, query url.Values, actionName string) ([]byte, error) {
+	return c.fetch(ctx, requestSpec{method: http.MethodGet, actionPath: actionPath, query: query, actionName: actionName, lookup: true})
 }
 
 func (c *Client) postReadOnlyJSON(ctx context.Context, actionPath string, query url.Values, payload []byte, actionName string) ([]byte, error) {
-	body, err := c.doRequest(ctx, requestSpec{
-		method:        http.MethodPost,
-		actionPath:    actionPath,
-		query:         query,
-		body:          payload,
-		actionName:    actionName,
-		allowNetRetry: false,
-	})
+	return c.fetch(ctx, requestSpec{method: http.MethodPost, actionPath: actionPath, query: query, body: payload, actionName: actionName})
+}
+
+func (c *Client) fetch(ctx context.Context, spec requestSpec) ([]byte, error) {
+	body, err := c.doRequest(ctx, spec)
 	if err != nil {
 		return nil, err
 	}

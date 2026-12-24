@@ -16,11 +16,12 @@ Oficina Española de Patentes y Marcas.
   `--human` produces sanitized terminal-safe text with source attribution.
 - **Hardened transport**: honest `User-Agent: oepm-cli/0.1 (+https://github.com/AbrahamCete/oepm-cli)`,
   loopback-only `OEPM_BASE_URL`, strict same-origin redirect guard, 16 MiB body cap,
-  zero retries on `403/429/404/500/502/504/TLS/decompression` errors, and a single
-  bounded `503`/transient retry with strict `Retry-After` validation.
+  no redirect that changes the request method, and a single bounded retry on `503`
+  only, with strict `Retry-After` validation. Nothing else is retried.
 - **Hardened MCP server (`oepm mcp`)**: five read-only tools with all four explicit
-  annotations, strict three-phase handshake, 2 MiB symmetric frame caps, 8 MiB
-  outbound queue, 1 MiB byte-accounted ingress queue, universal active ID reservation,
+  annotations, strict three-phase handshake, 2 MiB outbound frame cap, 8 MiB
+  outbound queue, 1 MiB byte-accounted ingress queue (so the effective inbound frame
+  limit is about 1 MiB), universal active ID reservation,
   C1/BiDi wire escaping, and safe shutdown.
 
 ## Installation
@@ -44,9 +45,10 @@ oepm date --tomo 1 --fecha 2026-12-23
 
 # Structured search (complete BusquedaAnotacionBody payload)
 oepm search --tomo 1 --text marca --fin 5
-oepm search --tomo 2 --denominacion bicicleta --fin 5
+oepm search --tomo 1 --denominacion zara --niza 25 --fin 5
+oepm search --tomo 1 --text marca --inicio 20 --fin 20   # second page of 20 rows
 oepm search --tomo 2 --inventor TESLA --fin 5
-oepm search --tomo 3 --text diseño --fin 5
+oepm search --tomo 3 --locarno 06 --fecha-desde 2026-12-01 --fecha-hasta 2026-12-23
 
 # Chapters, laws (Tomo 3), and modalities
 oepm catalog --tomo 1
@@ -69,9 +71,26 @@ oepm help search
   `[]` for partial payloads, so the client always sends the complete
   `BusquedaAnotacionBody` schema from `/v3/api-docs` (all fields present,
   `clasificacionViena: []` by default).
-- For Tomo 2 invention searches, `--denominacion` maps to `denominacionTexto`.
-  Free text (`--text`) also works for Tomo 2 (`textoBusqueda`).
-- `totales` is parsed as an optional integer; it is omitted when absent or malformed
+- `--inicio` is a row offset (from `0`) and `--fin` is a page size (`1` to `200`), not an
+  end index. For the next page, add `--fin` to `--inicio`.
+- `--orden 0` (default) returns the newest publications first; `--orden 1` the oldest.
+- OEPM silently ignores filters that do not apply to a Tomo and returns unfiltered rows.
+  The client rejects those combinations before any network I/O (exit code `2`):
+
+  | Filters | Tomo |
+  | --- | --- |
+  | `--text`, `--titular`, `--numero-solicitud`, `--modalidad`, `--capitulo`, `--subcapitulo`, `--fecha-desde`, `--fecha-hasta` | 1, 2, 3 |
+  | `--denominacion`, `--niza`, `--viena` | 1 |
+  | `--inventor`, `--cip` | 2 |
+  | `--locarno`, `--ley` | 3 |
+
+- `--subcapitulo` requires `--capitulo`, and `--fecha-hasta` requires `--fecha-desde`.
+- `--denominacion` matches trademark names that contain the text. OEPM has no title
+  filter for Tomo 2 or 3; `--text` is the closest option, and it may find nothing for a
+  word that appears only in a title.
+- `--viena` takes compact digits: `260101`, not `26.01.01`.
+- There is no designer filter: OEPM returns unfiltered rows for an unknown designer.
+- `totales` is omitted when absent, malformed, or inconsistent with the returned rows,
   instead of being fabricated as `0`.
 - Raw CVE, expediente, modalidad, fecha, and `xml_ANOTACION` values are preserved
   verbatim in JSON output.
@@ -80,7 +99,8 @@ oepm help search
 
 - `--human`: sanitized human-readable output with a `Source:` footer and a loopback
   notice when `OEPM_BASE_URL` is active.
-- `--timeout <duration>`: network and response-processing deadline (default `25s`).
+- `--timeout <duration>`: network and response-processing deadline (default `60s`;
+  some searches, such as `--cip` alone, take most of a minute).
 - `OEPM_BASE_URL`: loopback-only test override (`http://localhost:<port>`,
   `127.0.0.1`, or `[::1]`). An explicit blank or non-loopback value fails closed with
   exit code `2`. Loopback overrides disable proxies and dial only loopback addresses.
@@ -92,7 +112,7 @@ oepm help search
 | `0` | Success |
 | `1` | Upstream, network, rate-limit (`403`/`429`), malformed response, or write error |
 | `2` | Invalid arguments, flags, dates, CVEs, or invalid `OEPM_BASE_URL` |
-| `3` | Publication or CVE not found |
+| `3` | Publication or CVE not found (including dates without a bulletin) |
 
 ## MCP Server
 
@@ -100,9 +120,12 @@ Run `oepm mcp` to expose a newline-delimited JSON-RPC 2.0 MCP server over stdio:
 
 - `oepm_bopi_latest` — latest BOPI metadata (`tomo`)
 - `oepm_bopi_by_date` — publication metadata for a Tomo and ISO date (`tomo`, `fecha`)
-- `oepm_bopi_search` — structured annotation search (`tomo` plus filters)
+- `oepm_bopi_search` — structured annotation search (`tomo` plus the filters above, with
+  underscores: `fecha_desde`, `numero_solicitud`)
 - `oepm_bopi_catalog` — chapters, laws (Tomo 3), and modalities (`tomo`)
 - `oepm_bopi_cve` — CVE verification (`cve`)
+
+A date without a bulletin or an unknown CVE returns a tool error with code `not_found`.
 
 All tools declare `readOnlyHint: true`, `destructiveHint: false`,
 `idempotentHint: true`, and `openWorldHint: true`. Tool arguments and JSON-RPC frames

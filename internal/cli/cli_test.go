@@ -245,7 +245,7 @@ func TestStrictFlagAndInputValidation(t *testing.T) {
 		{"control text", []string{"search", "--tomo", "1", "--text", "a\u0085b"}},
 		{"no filter", []string{"search", "--tomo", "1"}},
 		{"empty viena item", []string{"search", "--tomo", "1", "--text", "x", "--viena", "01,,02"}},
-		{"bad fin range", []string{"search", "--tomo", "1", "--text", "x", "--inicio", "10", "--fin", "5"}},
+		{"zero page size", []string{"search", "--tomo", "1", "--text", "x", "--fin", "0"}},
 		{"bad orden", []string{"search", "--tomo", "1", "--text", "x", "--orden", "2"}},
 		{"bad date", []string{"date", "--tomo", "1", "--fecha", "23-12-2026"}},
 		{"invalid calendar date", []string{"date", "--tomo", "1", "--fecha", "2026-02-30"}},
@@ -285,7 +285,7 @@ func TestExitCodesAndErrorRedaction(t *testing.T) {
 			http.NotFound(w, r)
 		})
 		defer srv.Close()
-		code := h.app.Run(context.Background(), []string{"latest", "--tomo", "1"})
+		code := h.app.Run(context.Background(), []string{"date", "--tomo", "1", "--fecha", "2026-12-23"})
 		if code != ExitNotFound {
 			t.Fatalf("exit=%d want %d stderr=%s", code, ExitNotFound, h.stderr.String())
 		}

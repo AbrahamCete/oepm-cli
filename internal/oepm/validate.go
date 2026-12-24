@@ -11,12 +11,18 @@ import (
 
 const (
 	MinInicio      = 0
+	MaxInicio      = 1<<31 - 1 // OEPM parses the offset as a 32-bit integer
+	MinFin         = 1
 	MaxFin         = 200
 	DefaultFin     = 20
 	MaxTextLength  = 256
 	MaxFieldLength = 128
 	MaxVienaItems  = 10
 )
+
+// denominacionOperator is the default match operator of the official BOPI search form.
+// OEPM returns no rows when denominacionTexto is sent without an operator.
+const denominacionOperator = "Contenga"
 
 var cveRe = regexp.MustCompile(`^CVE-BOPI-T[1-3]-[0-9]{8}-[0-9]{8}$`)
 
@@ -34,7 +40,7 @@ func ValidateISODate(s string) (string, error) {
 		return "", &ValidationError{Message: "fecha must be an ISO date in YYYY-MM-DD format"}
 	}
 	t, err := time.Parse("2006-01-02", s)
-	if err != nil || t.Format("2006-01-02") != s {
+	if err != nil || t.Format("2006-01-02") != s || t.Year() < 1 {
 		return "", &ValidationError{Message: "fecha must be a valid ISO date in YYYY-MM-DD format"}
 	}
 	return s, nil
@@ -76,6 +82,56 @@ func ValidateFilterText(name, value string, maxLen int) error {
 	return nil
 }
 
+// tomoFilter describes a filter that is meaningful on one Tomo only.
+type tomoFilter struct {
+	name string
+	tomo int
+	set  bool
+}
+
+// validateTomoFilters rejects filters that do not apply to the requested Tomo. OEPM
+// silently ignores most of them and would present unfiltered rows as matches.
+func validateTomoFilters(f SearchFilters) error {
+	for _, flt := range []tomoFilter{
+		{"denominacion", 1, f.Denominacion != ""},
+		{"niza", 1, f.Niza != ""},
+		{"viena", 1, len(f.Viena) > 0},
+		{"inventor", 2, f.Inventor != ""},
+		{"cip", 2, f.CIP != ""},
+		{"locarno", 3, f.Locarno != ""},
+		{"ley", 3, f.Ley != ""},
+	} {
+		if flt.set && flt.tomo != f.Tomo {
+			return &ValidationError{Message: fmt.Sprintf("%s applies only to Tomo %d, not Tomo %d", flt.name, flt.tomo, f.Tomo)}
+		}
+	}
+	if f.Subcapitulo != "" && f.Capitulo == "" {
+		return &ValidationError{Message: "subcapitulo requires capitulo; OEPM ignores it otherwise"}
+	}
+	return nil
+}
+
+func validateDateRange(desde, hasta string) error {
+	if desde != "" {
+		if _, err := ValidateISODate(desde); err != nil {
+			return &ValidationError{Message: "fecha-desde must be a valid ISO date in YYYY-MM-DD format"}
+		}
+	}
+	if hasta == "" {
+		return nil
+	}
+	if _, err := ValidateISODate(hasta); err != nil {
+		return &ValidationError{Message: "fecha-hasta must be a valid ISO date in YYYY-MM-DD format"}
+	}
+	if desde == "" {
+		return &ValidationError{Message: "fecha-hasta requires fecha-desde; OEPM ignores it otherwise"}
+	}
+	if hasta < desde {
+		return &ValidationError{Message: "fecha-hasta must not be earlier than fecha-desde"}
+	}
+	return nil
+}
+
 // ValidateSearchFilters validates all search filters and pagination bounds.
 func ValidateSearchFilters(f SearchFilters) error {
 	if err := ValidateTomo(f.Tomo); err != nil {
@@ -96,6 +152,8 @@ func ValidateSearchFilters(f SearchFilters) error {
 		{"subcapitulo", f.Subcapitulo, 16},
 		{"niza", f.Niza, 16},
 		{"cip", f.CIP, 32},
+		{"locarno", f.Locarno, 32},
+		{"ley", f.Ley, 16},
 	}
 	hasFilter := false
 	for _, fld := range fields {
@@ -117,14 +175,23 @@ func ValidateSearchFilters(f SearchFilters) error {
 			return &ValidationError{Message: "viena contains an invalid classification"}
 		}
 	}
+	if f.FechaDesde != "" {
+		hasFilter = true
+	}
+	if err := validateDateRange(f.FechaDesde, f.FechaHasta); err != nil {
+		return err
+	}
 	if !hasFilter {
-		return &ValidationError{Message: "search requires at least one filter (for example --text, --denominacion, --titular, or --inventor)"}
+		return &ValidationError{Message: "search requires at least one filter (for example text, titular, or fecha-desde)"}
 	}
-	if f.Inicio < MinInicio {
-		return &ValidationError{Message: fmt.Sprintf("inicio must be between %d and %d", MinInicio, MaxFin)}
+	if err := validateTomoFilters(f); err != nil {
+		return err
 	}
-	if f.Fin < f.Inicio || f.Fin > MaxFin {
-		return &ValidationError{Message: fmt.Sprintf("fin must be between inicio and %d", MaxFin)}
+	if f.Inicio < MinInicio || f.Inicio > MaxInicio {
+		return &ValidationError{Message: fmt.Sprintf("inicio (row offset) must be between %d and %d", MinInicio, MaxInicio)}
+	}
+	if f.Fin < MinFin || f.Fin > MaxFin {
+		return &ValidationError{Message: fmt.Sprintf("fin (page size) must be between %d and %d", MinFin, MaxFin)}
 	}
 	if f.Orden != 0 && f.Orden != 1 {
 		return &ValidationError{Message: "orden must be 0 or 1"}
@@ -136,16 +203,25 @@ func ValidateSearchFilters(f SearchFilters) error {
 func BuildSearchBody(f SearchFilters) BusquedaAnotacionBody {
 	viena := make([]string, len(f.Viena))
 	copy(viena, f.Viena)
+	operator := ""
+	if f.Denominacion != "" {
+		operator = denominacionOperator
+	}
 	return BusquedaAnotacionBody{
 		Tomo:                  fmt.Sprintf("%d", f.Tomo),
 		TextoBusqueda:         f.Texto,
+		FechaPublicacionDesde: f.FechaDesde,
+		FechaPublicacionHasta: f.FechaHasta,
+		Denominacion:          operator,
 		DenominacionTexto:     f.Denominacion,
 		SolicitanteTitular:    f.Titular,
 		Inventor:              f.Inventor,
 		NumeroSolicitud:       f.NumeroSolicitud,
 		SelectedModalidadID:   f.Modalidad,
 		SelectedCapituloID:    f.Capitulo,
-		SelectedSubcapituloID: f.Subcapitulo,
+		SelectedsubCapituloID: f.Subcapitulo,
+		SelectedLeyID:         f.Ley,
+		ClasificacionLocarno:  f.Locarno,
 		ClasificacionNiza:     f.Niza,
 		ClasificacionCIP:      f.CIP,
 		ClasificacionViena:    viena,

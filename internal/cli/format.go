@@ -82,10 +82,7 @@ func renderLatestHuman(ctx context.Context, w io.Writer, res *oepm.LatestResult)
 func renderDateHuman(ctx context.Context, w io.Writer, res *oepm.DateResult) error {
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "Tomo %d publication for %s (%s)\n", res.Tomo, sanitizeText(res.Fecha), sanitizeText(res.FechaOEPM))
-	if !res.Found || res.Publication == nil {
-		fmt.Fprintln(&buf, "  No publication found for this date.")
-	} else {
-		p := res.Publication
+	if p := res.Publication; p != nil {
 		fmt.Fprintf(&buf, "  Fecha: %s\n", ptrText(p.FechaPublicacion))
 		fmt.Fprintf(&buf, "  ID: %s\n", ptrInt64Text(p.ID))
 		fmt.Fprintf(&buf, "  PDF: %s\n", ptrText(p.IDPdfUcm))
@@ -99,7 +96,7 @@ func renderDateHuman(ctx context.Context, w io.Writer, res *oepm.DateResult) err
 
 func renderSearchHuman(ctx context.Context, w io.Writer, res *oepm.SearchResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "Tomo %d BOPI search (orden %d, inicio %d, fin %d)\n", res.Tomo, res.Orden, res.Inicio, res.Fin)
+	fmt.Fprintf(&buf, "Tomo %d BOPI search (orden %d, offset %d, page size %d)\n", res.Tomo, res.Orden, res.Inicio, res.Fin)
 	fmt.Fprintf(&buf, "  Totales: %s  Devueltos: %d\n", ptrIntText(res.Totales), res.Devueltos)
 	for i, r := range res.Registros {
 		fmt.Fprintf(&buf, "  [%d] %s | id=%s | fecha=%s | expediente=%s | modalidad=%s\n",

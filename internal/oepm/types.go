@@ -4,11 +4,16 @@ package oepm
 
 import (
 	"encoding/json"
+	"time"
 )
 
 const (
 	// DefaultBaseURL is the official OEPM BOPI REST API base URL.
 	DefaultBaseURL = "https://sede.oepm.gob.es/apibopiweb"
+
+	// DefaultTimeout bounds one command or tool call. Live unindexed searches (for example
+	// a CIP-only query) were observed to take up to 48 seconds.
+	DefaultTimeout = 60 * time.Second
 
 	// UserAgent is the honest descriptive User-Agent required by OEPM etiquette.
 	UserAgent = "oepm-cli/0.1 (+https://github.com/AbrahamCete/oepm-cli)"
@@ -118,13 +123,18 @@ type SearchFilters struct {
 	Niza            string
 	CIP             string
 	Viena           []string
-	Inicio          int
-	Fin             int
-	Orden           int
+	Locarno         string
+	Ley             string
+	FechaDesde      string // ISO YYYY-MM-DD
+	FechaHasta      string // ISO YYYY-MM-DD; OEPM ignores it without FechaDesde
+	Inicio          int    // zero-based row offset
+	Fin             int    // page size, despite the upstream name
+	Orden           int    // 0 = newest first, 1 = oldest first
 }
 
 // BusquedaAnotacionBody mirrors the complete /v3/api-docs BusquedaAnotacionBody schema.
 // Every schema field is serialized (no omitempty): OEPM silently returns [] for partial payloads.
+// The schema declares two subchapter fields; OEPM honours only selectedsubCapituloId.
 type BusquedaAnotacionBody struct {
 	Tomo                  string   `json:"tomo"`
 	TextoBusqueda         string   `json:"textoBusqueda"`

@@ -312,7 +312,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "oepm_bopi_by_date",
-			Description: "Fetch BOPI publication metadata for a Tomo and calendar date (ISO YYYY-MM-DD; formatted to OEPM DD-MM-YYYY). Returns found=false when no publication exists.",
+			Description: "Fetch BOPI publication metadata for a Tomo and calendar date (ISO YYYY-MM-DD; formatted to OEPM DD-MM-YYYY). Returns a not_found tool error when no bulletin was published that day.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -326,7 +326,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "oepm_bopi_search",
-			Description: "Search OEPM BOPI annotations (trademarks Tomo 1, inventions/patents Tomo 2, designs Tomo 3) via read-only POST /buscarAnotaciones with the complete OEPM BusquedaAnotacionBody payload. Tomo 2 title searches use denominacion. Returns honest totals (omitted when absent).",
+			Description: "Search OEPM BOPI annotations (trademarks Tomo 1, inventions/patents Tomo 2, designs Tomo 3) via read-only POST /buscarAnotaciones with the complete OEPM BusquedaAnotacionBody payload. Filters limited to one Tomo are rejected elsewhere because OEPM would ignore them; OEPM has no title filter for Tomo 2 or 3. Returns honest totals (omitted when absent or inconsistent).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -334,25 +334,29 @@ func listTools() []toolDefinition {
 				"properties": map[string]any{
 					"tomo":             tomoProp,
 					"text":             map[string]any{"type": "string", "minLength": 1, "maxLength": oepm.MaxTextLength, "description": "Optional free-text search term (textoBusqueda)."},
-					"denominacion":     map[string]any{"type": "string", "minLength": 1, "maxLength": oepm.MaxTextLength, "description": "Optional title/denomination filter (Tomo 2 maps to denominacionTexto)."},
+					"denominacion":     map[string]any{"type": "string", "minLength": 1, "maxLength": oepm.MaxTextLength, "description": "Optional trademark name filter, matched as contains (denominacionTexto). Tomo 1 only."},
 					"titular":          map[string]any{"type": "string", "minLength": 1, "maxLength": oepm.MaxFieldLength, "description": "Optional applicant/titleholder filter (solicitanteTitular)."},
-					"inventor":         map[string]any{"type": "string", "minLength": 1, "maxLength": oepm.MaxFieldLength, "description": "Optional inventor filter (inventor)."},
+					"inventor":         map[string]any{"type": "string", "minLength": 1, "maxLength": oepm.MaxFieldLength, "description": "Optional inventor filter (inventor). Tomo 2 only."},
 					"numero_solicitud": map[string]any{"type": "string", "minLength": 1, "maxLength": 64, "description": "Optional application number filter (numeroSolicitud)."},
 					"modalidad":        map[string]any{"type": "string", "minLength": 1, "maxLength": 16, "description": "Optional modality identifier (selectedModalidadId)."},
 					"capitulo":         map[string]any{"type": "string", "minLength": 1, "maxLength": 16, "description": "Optional chapter identifier (selectedCapituloId)."},
-					"subcapitulo":      map[string]any{"type": "string", "minLength": 1, "maxLength": 16, "description": "Optional subchapter identifier (selectedSubcapituloId)."},
-					"niza":             map[string]any{"type": "string", "minLength": 1, "maxLength": 16, "description": "Optional Nice classification (clasificacionNiza)."},
-					"cip":              map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "description": "Optional IPC/CIP classification (clasificacionCIP)."},
+					"subcapitulo":      map[string]any{"type": "string", "minLength": 1, "maxLength": 16, "description": "Optional subchapter identifier (selectedsubCapituloId). Requires capitulo."},
+					"niza":             map[string]any{"type": "string", "minLength": 1, "maxLength": 16, "description": "Optional Nice classification (clasificacionNiza). Tomo 1 only."},
+					"cip":              map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "description": "Optional IPC/CIP classification (clasificacionCIP). Tomo 2 only."},
+					"locarno":          map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "description": "Optional Locarno classification (clasificacionLocarno). Tomo 3 only."},
+					"ley":              map[string]any{"type": "string", "minLength": 1, "maxLength": 16, "description": "Optional law identifier from oepm_bopi_catalog (selectedLeyId). Tomo 3 only."},
+					"fecha_desde":      map[string]any{"type": "string", "pattern": `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`, "description": "Optional earliest publication date, ISO YYYY-MM-DD."},
+					"fecha_hasta":      map[string]any{"type": "string", "pattern": `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`, "description": "Optional latest publication date, ISO YYYY-MM-DD. Requires fecha_desde."},
 					"viena": map[string]any{
-						"description": "Optional Vienna classification codes (at most 10).",
+						"description": "Optional Vienna classification codes in compact digits, such as 260101 (at most 10). Tomo 1 only.",
 						"oneOf": []any{
 							map[string]any{"type": "string", "minLength": 1, "maxLength": 320, "description": "Comma-separated Vienna codes."},
 							map[string]any{"type": "array", "maxItems": oepm.MaxVienaItems, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 32}},
 						},
 					},
-					"inicio": map[string]any{"type": "integer", "minimum": oepm.MinInicio, "maximum": oepm.MaxFin, "description": "First result index (default 0)."},
-					"fin":    map[string]any{"type": "integer", "minimum": oepm.MinInicio, "maximum": oepm.MaxFin, "description": "Last result index (default 20, max 200)."},
-					"orden":  map[string]any{"type": "integer", "minimum": 0, "maximum": 1, "description": "Sort order: 0 ascending, 1 descending (default 0)."},
+					"inicio": map[string]any{"type": "integer", "minimum": oepm.MinInicio, "maximum": oepm.MaxInicio, "description": "Row offset, starting at 0 (default 0). For the next page, add fin."},
+					"fin":    map[string]any{"type": "integer", "minimum": oepm.MinFin, "maximum": oepm.MaxFin, "description": "Page size, not an end index (default 20, max 200)."},
+					"orden":  map[string]any{"type": "integer", "minimum": 0, "maximum": 1, "description": "Sort by publication date: 0 = newest first, 1 = oldest first (default 0)."},
 				},
 			},
 			Annotations: ro,
@@ -372,7 +376,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "oepm_bopi_cve",
-			Description: "Verify an OEPM BOPI CVE identifier (CVE-BOPI-T<1|2|3>-<YYYYMMDD>-<8 digits>) via buscarPublicacionesCve and paginascsv/cargar. Metadata and page references only; never downloads PDFs.",
+			Description: "Verify an OEPM BOPI CVE identifier (CVE-BOPI-T<1|2|3>-<YYYYMMDD>-<8 digits>) via buscarPublicacionesCve and paginascsv/cargar. Returns a not_found tool error for unknown CVEs. Metadata and page references only; never downloads PDFs.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -689,7 +693,8 @@ func callSearch(ctx context.Context, client *oepm.Client, id json.RawMessage, ra
 	allowed := map[string]bool{
 		"tomo": true, "text": true, "denominacion": true, "titular": true, "inventor": true,
 		"numero_solicitud": true, "modalidad": true, "capitulo": true, "subcapitulo": true,
-		"niza": true, "cip": true, "viena": true, "inicio": true, "fin": true, "orden": true,
+		"niza": true, "cip": true, "viena": true, "locarno": true, "ley": true,
+		"fecha_desde": true, "fecha_hasta": true, "inicio": true, "fin": true, "orden": true,
 	}
 	args, err := parseStrictArgs(rawArgs, allowed)
 	if err != nil {
@@ -704,75 +709,37 @@ func callSearch(ctx context.Context, client *oepm.Client, id json.RawMessage, ra
 		return invalidParamsError(id, err.Error())
 	}
 	f := oepm.SearchFilters{Tomo: tomo, Fin: oepm.DefaultFin}
-	if v, ok := args["text"]; ok {
-		s, err := decodeString(v, "text")
+	for _, arg := range []struct {
+		name string
+		dst  *string
+	}{
+		{"text", &f.Texto},
+		{"denominacion", &f.Denominacion},
+		{"titular", &f.Titular},
+		{"inventor", &f.Inventor},
+		{"numero_solicitud", &f.NumeroSolicitud},
+		{"modalidad", &f.Modalidad},
+		{"capitulo", &f.Capitulo},
+		{"subcapitulo", &f.Subcapitulo},
+		{"niza", &f.Niza},
+		{"cip", &f.CIP},
+		{"locarno", &f.Locarno},
+		{"ley", &f.Ley},
+		{"fecha_desde", &f.FechaDesde},
+		{"fecha_hasta", &f.FechaHasta},
+	} {
+		v, ok := args[arg.name]
+		if !ok {
+			continue
+		}
+		s, err := decodeString(v, arg.name)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		f.Texto = s
-	}
-	if v, ok := args["denominacion"]; ok {
-		s, err := decodeString(v, "denominacion")
-		if err != nil {
-			return invalidParamsError(id, err.Error())
+		if s == "" {
+			return invalidParamsError(id, fmt.Sprintf("argument %q must not be empty", arg.name))
 		}
-		f.Denominacion = s
-	}
-	if v, ok := args["titular"]; ok {
-		s, err := decodeString(v, "titular")
-		if err != nil {
-			return invalidParamsError(id, err.Error())
-		}
-		f.Titular = s
-	}
-	if v, ok := args["inventor"]; ok {
-		s, err := decodeString(v, "inventor")
-		if err != nil {
-			return invalidParamsError(id, err.Error())
-		}
-		f.Inventor = s
-	}
-	if v, ok := args["numero_solicitud"]; ok {
-		s, err := decodeString(v, "numero_solicitud")
-		if err != nil {
-			return invalidParamsError(id, err.Error())
-		}
-		f.NumeroSolicitud = s
-	}
-	if v, ok := args["modalidad"]; ok {
-		s, err := decodeString(v, "modalidad")
-		if err != nil {
-			return invalidParamsError(id, err.Error())
-		}
-		f.Modalidad = s
-	}
-	if v, ok := args["capitulo"]; ok {
-		s, err := decodeString(v, "capitulo")
-		if err != nil {
-			return invalidParamsError(id, err.Error())
-		}
-		f.Capitulo = s
-	}
-	if v, ok := args["subcapitulo"]; ok {
-		s, err := decodeString(v, "subcapitulo")
-		if err != nil {
-			return invalidParamsError(id, err.Error())
-		}
-		f.Subcapitulo = s
-	}
-	if v, ok := args["niza"]; ok {
-		s, err := decodeString(v, "niza")
-		if err != nil {
-			return invalidParamsError(id, err.Error())
-		}
-		f.Niza = s
-	}
-	if v, ok := args["cip"]; ok {
-		s, err := decodeString(v, "cip")
-		if err != nil {
-			return invalidParamsError(id, err.Error())
-		}
-		f.CIP = s
+		*arg.dst = s
 	}
 	if v, ok := args["viena"]; ok {
 		vals, err := decodeViena(v)
@@ -782,14 +749,14 @@ func callSearch(ctx context.Context, client *oepm.Client, id json.RawMessage, ra
 		f.Viena = vals
 	}
 	if v, ok := args["inicio"]; ok {
-		n, err := decodeIntegral(v, "inicio", oepm.MinInicio, oepm.MaxFin)
+		n, err := decodeIntegral(v, "inicio", oepm.MinInicio, oepm.MaxInicio)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
 		f.Inicio = n
 	}
 	if v, ok := args["fin"]; ok {
-		n, err := decodeIntegral(v, "fin", oepm.MinInicio, oepm.MaxFin)
+		n, err := decodeIntegral(v, "fin", oepm.MinFin, oepm.MaxFin)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}

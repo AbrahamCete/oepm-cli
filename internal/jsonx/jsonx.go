@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -42,6 +43,20 @@ func optInt(v, def int) int {
 	return def
 }
 
+// FoldKey folds a key the way encoding/json matches struct fields: every rune maps to the
+// smallest member of its simple-folding orbit, so U+017F folds with "s" and U+212A with "k".
+func FoldKey(key string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, key)
+}
+
 type frame struct {
 	kind     byte // '{' or '['
 	state    byte // 0 start, 1 colon, 2 value, 3 comma/close
@@ -73,11 +88,11 @@ func Validate(ctx context.Context, raw []byte, opts Options) error {
 
 	reserved := make(map[string]string, len(opts.ReservedKeys))
 	for _, k := range opts.ReservedKeys {
-		reserved[strings.ToLower(k)] = k
+		reserved[FoldKey(k)] = k
 	}
 	rejected := make(map[string]struct{}, len(opts.RejectTopLevelKeys))
 	for _, k := range opts.RejectTopLevelKeys {
-		rejected[strings.ToLower(k)] = struct{}{}
+		rejected[FoldKey(k)] = struct{}{}
 	}
 
 	var stack []frame
@@ -173,7 +188,7 @@ func Validate(ctx context.Context, raw []byte, opts Options) error {
 					if _, dup := top.seen[key]; dup {
 						return &ValidationError{Message: "duplicate JSON object key"}
 					}
-					lower := strings.ToLower(key)
+					lower := FoldKey(key)
 					if opts.CaseInsensitiveKeys {
 						if _, dup := top.seenFold[lower]; dup {
 							return &ValidationError{Message: "case-variant duplicate JSON object key"}

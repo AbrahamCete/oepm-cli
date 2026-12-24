@@ -32,6 +32,10 @@ fecha concreta (entrada ISO `YYYY-MM-DD`, convertida a `DD-MM-YYYY`), búsquedas
 estructuradas con el cuerpo completo `BusquedaAnotacionBody`, catálogos de
 capítulos, leyes y modalidades, y la verificación de identificadores CVE.
 
+En las búsquedas, `--inicio` es el desplazamiento y `--fin` el tamaño de página
+(1 a 200); `--orden 0` muestra primero lo más reciente y `--orden 1` lo más antiguo.
+Los filtros que la OEPM ignora en un tomo se rechazan antes de consultar la API.
+
 ## Límite de acceso sin clave
 
 La API pública sin autenticación expone únicamente metadatos, referencias y

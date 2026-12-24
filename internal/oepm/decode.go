@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/AbrahamCete/oepm-cli/internal/jsonx"
@@ -64,6 +65,26 @@ type apiPaginaCSV struct {
 	ID             *string `json:"id"`
 }
 
+// decodePublication decodes a publication object and checks that it describes the
+// requested Tomo and references at least one document.
+func decodePublication(trimmed []byte, tomo int) (*Publication, error) {
+	var pub Publication
+	if trimmed[0] != '{' || json.Unmarshal(trimmed, &pub) != nil {
+		return nil, &UpstreamError{Message: "OEPM publication response had an unexpected shape"}
+	}
+	if pub.Tomo == nil || *pub.Tomo != tomo {
+		return nil, &UpstreamError{Message: "OEPM publication response does not match the requested tomo"}
+	}
+	for _, id := range []*string{pub.IDPdfUcm, pub.IDXmlUcm, pub.IDHtmlUcm, pub.IDTxtUcm} {
+		if !isBlank(id) {
+			return &pub, nil
+		}
+	}
+	return nil, &UpstreamError{Message: "OEPM publication response references no documents"}
+}
+
+func isBlank(s *string) bool { return s == nil || strings.TrimSpace(*s) == "" }
+
 // Latest fetches /ultimasPublicaciones?tomo=N.
 func (c *Client) Latest(ctx context.Context, tomo int) (*LatestResult, error) {
 	if err := ValidateTomo(tomo); err != nil {
@@ -80,18 +101,25 @@ func (c *Client) Latest(ctx context.Context, tomo int) (*LatestResult, error) {
 	if err := validateUpstreamJSON(ctx, trimmed, publicationReservedKeys); err != nil {
 		return nil, err
 	}
-	var pub Publication
-	if err := json.Unmarshal(trimmed, &pub); err != nil {
-		return nil, &UpstreamError{Message: "OEPM latest publication response had an unexpected shape"}
+	pub, err := decodePublication(trimmed, tomo)
+	if err != nil {
+		return nil, err
+	}
+	if pub.ID == nil || *pub.ID <= 0 || pub.FechaPublicacion == nil {
+		return nil, &UpstreamError{Message: "OEPM latest publication response is missing its id or date"}
+	}
+	if _, err := ValidateISODate(*pub.FechaPublicacion); err != nil {
+		return nil, &UpstreamError{Message: "OEPM latest publication response has an invalid date"}
 	}
 	return &LatestResult{
 		Tomo:        tomo,
-		Publication: pub,
+		Publication: *pub,
 		Source:      makeSource("BOPI latest publication", "/ultimasPublicaciones", c.Loopback()),
 	}, nil
 }
 
 // ByDate fetches /publicacionesBopiTomoYFecha/<tomo>/<DD-MM-YYYY> from an ISO date.
+// It returns NotFoundError when OEPM published no bulletin that day.
 func (c *Client) ByDate(ctx context.Context, tomo int, isoDate string) (*DateResult, error) {
 	if err := ValidateTomo(tomo); err != nil {
 		return nil, err
@@ -105,31 +133,34 @@ func (c *Client) ByDate(ctx context.Context, tomo int, isoDate string) (*DateRes
 		return nil, err
 	}
 	path := fmt.Sprintf("/publicacionesBopiTomoYFecha/%d/%s", tomo, oepmDate)
-	body, err := c.getJSON(ctx, path, nil, "publicacionesBopiTomoYFecha")
+	body, err := c.lookupJSON(ctx, path, nil, "publicacionesBopiTomoYFecha")
 	if err != nil {
 		return nil, err
 	}
 	trimmed := jsonx.TrimWS(body)
-	res := &DateResult{
-		Tomo:      tomo,
-		Fecha:     iso,
-		FechaOEPM: oepmDate,
-		Source:    makeSource("BOPI publication by date", "/publicacionesBopiTomoYFecha/{tomo}/{fecha}", c.Loopback()),
-	}
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		res.Found = false
-		return res, nil
+	if len(trimmed) == 0 || jsonx.IsNull(trimmed) {
+		return nil, &NotFoundError{Message: fmt.Sprintf("OEPM has no Tomo %d publication for %s", tomo, iso)}
 	}
 	if err := validateUpstreamJSON(ctx, trimmed, publicationReservedKeys); err != nil {
 		return nil, err
 	}
-	var pub Publication
-	if err := json.Unmarshal(trimmed, &pub); err != nil {
-		return nil, &UpstreamError{Message: "OEPM publication-by-date response had an unexpected shape"}
+	pub, err := decodePublication(trimmed, tomo)
+	if err != nil {
+		return nil, err
 	}
-	res.Found = true
-	res.Publication = &pub
-	return res, nil
+	// This route returns null id and fechaPublicacion for every real bulletin, so a date
+	// is checked only when present.
+	if pub.FechaPublicacion != nil && *pub.FechaPublicacion != iso {
+		return nil, &UpstreamError{Message: "OEPM publication response does not match the requested date"}
+	}
+	return &DateResult{
+		Tomo:        tomo,
+		Fecha:       iso,
+		FechaOEPM:   oepmDate,
+		Found:       true,
+		Publication: pub,
+		Source:      makeSource("BOPI publication by date", "/publicacionesBopiTomoYFecha/{tomo}/{fecha}", c.Loopback()),
+	}, nil
 }
 
 // Search runs the read-only POST /buscarAnotaciones query with the complete schema payload.
@@ -159,14 +190,16 @@ func (c *Client) Search(ctx context.Context, f SearchFilters) (*SearchResult, er
 		return nil, err
 	}
 	var rows []apiAnotacion
-	if err := json.Unmarshal(trimmed, &rows); err != nil {
+	if trimmed[0] != '[' || json.Unmarshal(trimmed, &rows) != nil {
 		return nil, &UpstreamError{Message: "OEPM search response had an unexpected shape"}
 	}
 	registros := make([]Anotacion, 0, len(rows))
-	var totales *int
 	for _, row := range rows {
-		if totales == nil {
-			totales = jsonx.ParseOptionalInt(row.Totales)
+		if isBlank(row.ID) {
+			return nil, &UpstreamError{Message: "OEPM search response contained a record without an id"}
+		}
+		if !isBlank(row.Tomo) && strings.TrimSpace(*row.Tomo) != strconv.Itoa(f.Tomo) {
+			return nil, &UpstreamError{Message: "OEPM search response contained a record from another tomo"}
 		}
 		registros = append(registros, row.Anotacion)
 	}
@@ -175,11 +208,31 @@ func (c *Client) Search(ctx context.Context, f SearchFilters) (*SearchResult, er
 		Inicio:    f.Inicio,
 		Fin:       f.Fin,
 		Orden:     f.Orden,
-		Totales:   totales,
+		Totales:   consistentTotal(rows, f.Inicio),
 		Devueltos: len(registros),
 		Registros: registros,
 		Source:    makeSource("BOPI annotations search", "/buscarAnotaciones", c.Loopback()),
 	}, nil
+}
+
+// consistentTotal returns the total repeated on every row. It returns nil when rows
+// disagree or the value cannot hold the rows already seen, rather than guessing.
+func consistentTotal(rows []apiAnotacion, offset int) *int {
+	var total *int
+	for _, row := range rows {
+		n := jsonx.ParseOptionalInt(row.Totales)
+		if n == nil {
+			continue
+		}
+		if total != nil && *total != *n {
+			return nil
+		}
+		total = n
+	}
+	if total == nil || *total-len(rows) < offset {
+		return nil
+	}
+	return total
 }
 
 // Catalog fetches chapters/modalities (and Tomo 3 laws) for a Tomo.
@@ -243,29 +296,54 @@ func (c *Client) Catalog(ctx context.Context, tomo int) (*CatalogResult, error) 
 	return res, nil
 }
 
+// checkCVEPublication interprets the /buscarPublicacionesCve object. OEPM answers HTTP 200
+// with {"id_PAGINA_CSV":""} for an unknown CVE.
+func checkCVEPublication(trimmed []byte) error {
+	var fields map[string]json.RawMessage
+	if trimmed[0] != '{' || json.Unmarshal(trimmed, &fields) != nil {
+		return &UpstreamError{Message: "OEPM CVE lookup response had an unexpected shape"}
+	}
+	raw, ok := fields["id_PAGINA_CSV"]
+	if !ok && len(fields) > 0 {
+		return &UpstreamError{Message: "OEPM CVE lookup response is missing id_PAGINA_CSV"}
+	}
+	raw = jsonx.TrimWS(raw)
+	if len(raw) > 0 && (raw[0] == '{' || raw[0] == '[' || raw[0] == 't' || raw[0] == 'f') {
+		return &UpstreamError{Message: "OEPM CVE lookup response had an unexpected shape"}
+	}
+	if strings.TrimSpace(rawScalarToString(raw)) == "" {
+		return errCVENotFound()
+	}
+	return nil
+}
+
+func errCVENotFound() error {
+	return &NotFoundError{Message: "OEPM could not find a publication for the requested CVE"}
+}
+
 // CVE verifies a BOPI CVE via buscarPublicacionesCve and paginascsv/cargar.
 func (c *Client) CVE(ctx context.Context, cve string) (*CVEResult, error) {
 	if err := ValidateCVE(cve); err != nil {
 		return nil, err
 	}
 	pubPath := "/buscarPublicacionesCve/" + cve
-	body, err := c.getJSON(ctx, pubPath, nil, "buscarPublicacionesCve")
+	body, err := c.lookupJSON(ctx, pubPath, nil, "buscarPublicacionesCve")
 	if err != nil {
 		var up *UpstreamError
 		if asUpstream(err, &up) && up.StatusCode == 400 {
-			return nil, &NotFoundError{Message: "OEPM could not find a publication for the requested CVE"}
+			return nil, errCVENotFound()
 		}
 		return nil, err
 	}
 	trimmed := jsonx.TrimWS(body)
 	if len(trimmed) == 0 {
-		return nil, &NotFoundError{Message: "OEPM could not find a publication for the requested CVE"}
+		return nil, errCVENotFound()
 	}
 	if err := validateUpstreamJSON(ctx, trimmed, []string{"id_PAGINA_CSV"}); err != nil {
 		return nil, err
 	}
-	if trimmed[0] != '{' {
-		return nil, &UpstreamError{Message: "OEPM CVE lookup response had an unexpected shape"}
+	if err := checkCVEPublication(trimmed); err != nil {
+		return nil, err
 	}
 	var compact bytes.Buffer
 	if err := json.Compact(&compact, trimmed); err != nil {
@@ -289,11 +367,17 @@ func (c *Client) CVE(ctx context.Context, cve string) (*CVEResult, error) {
 		return nil, err
 	}
 	var pages []apiPaginaCSV
-	if err := json.Unmarshal(pagesTrimmed, &pages); err != nil {
+	if pagesTrimmed[0] != '[' || json.Unmarshal(pagesTrimmed, &pages) != nil {
 		return nil, &UpstreamError{Message: "OEPM page lookup response had an unexpected shape"}
+	}
+	if len(pages) == 0 {
+		return nil, errCVENotFound()
 	}
 	outPages := make([]PaginaCSV, 0, len(pages))
 	for _, p := range pages {
+		if p.IDPagina == nil || *p.IDPagina != cve {
+			return nil, &UpstreamError{Message: "OEPM page lookup response does not match the requested CVE"}
+		}
 		outPages = append(outPages, PaginaCSV(p))
 	}
 	return &CVEResult{
@@ -309,7 +393,7 @@ func (c *Client) PDFInfo(ctx context.Context, id int64) (string, error) {
 	if id <= 0 {
 		return "", &ValidationError{Message: "id must be a positive integer"}
 	}
-	body, err := c.getJSON(ctx, "/visorPdfInfo", values("id", fmt.Sprintf("%d", id)), "visorPdfInfo")
+	body, err := c.lookupJSON(ctx, "/visorPdfInfo", values("id", fmt.Sprintf("%d", id)), "visorPdfInfo")
 	if err != nil {
 		return "", err
 	}

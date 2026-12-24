@@ -169,7 +169,7 @@ func validateAndExtractMCPFrame(ctx context.Context, raw []byte) (mcpEnvelope, i
 					if _, dup := top.seenKeys[key]; dup {
 						return mcpEnvelope{}, -32600, errors.New("invalid request: duplicate key")
 					}
-					lowerKey := strings.ToLower(key)
+					lowerKey := jsonx.FoldKey(key)
 					if _, dup := top.seenFold[lowerKey]; dup {
 						return mcpEnvelope{}, -32600, errors.New("invalid request: case-variant duplicate key")
 					}

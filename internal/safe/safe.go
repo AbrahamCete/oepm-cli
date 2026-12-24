@@ -7,17 +7,18 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
-// IsInvisibleFormatRune reports Unicode formatting runes that can hide or reorder text.
+// IsInvisibleFormatRune reports Unicode runes that can hide or reorder text: format
+// characters (BiDi controls, zero-width runes, soft hyphen, tags), default-ignorable
+// code points (such as Hangul fillers), and variation selectors.
 func IsInvisibleFormatRune(r rune) bool {
-	return r == 0x061c ||
-		r == 0x200b || r == 0x200c || r == 0x200d ||
-		r == 0x200e || r == 0x200f ||
-		(r >= 0x202a && r <= 0x202e) ||
-		(r >= 0x2066 && r <= 0x2069) ||
-		r == 0xfeff
+	if r < 0x80 {
+		return false
+	}
+	return unicode.In(r, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
 // IsDisplayControlRune reports DEL, C0/C1 controls, BiDi controls, zero-width format
@@ -111,6 +112,21 @@ func SanitizeText(s string) string {
 	return b.String()
 }
 
+// NeedsWireEscape reports non-ASCII display-control runes (and DEL) that JSON encoders
+// emit raw. Lower ASCII controls are already escaped by the encoder.
+func NeedsWireEscape(r rune) bool {
+	return r != utf8.RuneError && r >= 0x7f && IsDisplayControlRune(r)
+}
+
+// JSONEscapeRune returns the \uXXXX escape for r, using a surrogate pair above U+FFFF.
+func JSONEscapeRune(r rune) string {
+	if r > 0xffff {
+		hi, lo := utf16.EncodeRune(r)
+		return fmt.Sprintf("\\u%04x\\u%04x", hi, lo)
+	}
+	return fmt.Sprintf("\\u%04x", r)
+}
+
 // WireEscapeJSON escapes display-control runes that JSON allows raw (DEL, C1, BiDi,
 // zero-width format runes, U+2028/U+2029) as \uXXXX sequences in an already-encoded
 // JSON byte stream. String bytes remain semantically identical after decoding.
@@ -119,8 +135,8 @@ func WireEscapeJSON(raw []byte) []byte {
 	out.Grow(len(raw))
 	for i := 0; i < len(raw); {
 		r, size := utf8.DecodeRune(raw[i:])
-		if r != utf8.RuneError && IsDisplayControlRune(r) && (r >= 0x80 || r == 0x7f) {
-			fmt.Fprintf(&out, "\\u%04x", r)
+		if NeedsWireEscape(r) {
+			out.WriteString(JSONEscapeRune(r))
 		} else {
 			out.Write(raw[i : i+size])
 		}
@@ -155,8 +171,19 @@ func BoundRedacted(s string, max int) string {
 	if max <= 0 || len(red) <= max {
 		return red
 	}
-	if max > 3 {
-		return red[:max-3] + "..."
+	suffix := "..."
+	if max <= len(suffix) {
+		suffix = ""
 	}
-	return red[:max]
+	cut := max - len(suffix)
+	for cut > 0 && !utf8.RuneStart(red[cut]) {
+		cut--
+	}
+	return red[:cut] + suffix
+}
+
+// QuoteInput quotes user input for a diagnostic. It redacts before quoting, because
+// quoting first would turn hidden runes into visible escapes that split a secret marker.
+func QuoteInput(s string) string {
+	return fmt.Sprintf("%q", Redact(s))
 }

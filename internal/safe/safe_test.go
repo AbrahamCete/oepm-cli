@@ -1,8 +1,10 @@
 package safe
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestSanitizeTextStripsControlsAndBiDi(t *testing.T) {
@@ -79,5 +81,42 @@ func TestRedact(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestInvisibleRunesAreEffectivelyEmpty(t *testing.T) {
+	for _, r := range []rune{0x2060, 0x00ad, 0x3164, 0x115f, 0x034f, 0xfe0f, 0xe0001} {
+		if !IsEffectivelyEmpty(string(r)) || !HasInvalidInput("a"+string(r)) {
+			t.Errorf("U+%04X not treated as invisible", r)
+		}
+	}
+}
+
+func TestWireEscapeJSONSupplementaryRune(t *testing.T) {
+	in := `"a` + string(rune(0xe0001)) + `b"`
+	got := WireEscapeJSON([]byte(in))
+	if string(got) != `"a\udb40\udc01b"` {
+		t.Fatalf("WireEscapeJSON = %s", got)
+	}
+	var back string
+	if err := json.Unmarshal(got, &back); err != nil || back != "a"+string(rune(0xe0001))+"b" {
+		t.Fatalf("round trip = %q, %v", back, err)
+	}
+}
+
+func TestBoundRedactedKeepsRunesWhole(t *testing.T) {
+	in := strings.Repeat("ñ", 50)
+	for max := 1; max <= 20; max++ {
+		if got := BoundRedacted(in, max); !utf8.ValidString(got) || len(got) > max {
+			t.Fatalf("BoundRedacted(max=%d) = %q", max, got)
+		}
+	}
+}
+
+func TestQuoteInputRedactsHiddenSecrets(t *testing.T) {
+	for _, in := range []string{"Bearer secret123", "Bear\u202eer secret123", "to\u2060ken=secret123"} {
+		if got := QuoteInput(in); strings.Contains(got, "secret123") || !strings.HasPrefix(got, `"`) {
+			t.Fatalf("QuoteInput(%q) = %s", in, got)
+		}
 	}
 }

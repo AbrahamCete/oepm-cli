@@ -119,13 +119,8 @@ func TestLatestAndByDate(t *testing.T) {
 		t.Fatalf("unexpected byDate: %+v", byDate)
 	}
 
-	empty, err := c.ByDate(context.Background(), 1, "2026-12-24")
-	if err != nil {
-		t.Fatalf("ByDate empty: %v", err)
-	}
-	if empty.Found || empty.Publication != nil {
-		t.Fatalf("expected found=false for empty response, got %+v", empty)
-	}
+	_, err = c.ByDate(context.Background(), 1, "2026-12-24")
+	wantErrorKind(t, err, "notfound")
 }
 
 func TestSearchCompleteBodyAndTotals(t *testing.T) {
@@ -288,8 +283,8 @@ func TestCVEAndPDFInfo(t *testing.T) {
 		case r.URL.Path == "/predicar":
 			http.NotFound(w, r)
 		case strings.HasPrefix(r.URL.Path, "/buscarPublicacionesCve/"):
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"message":"error"}`)
+			// The live API answers 200 with a blank id for an unknown CVE.
+			_, _ = io.WriteString(w, `{"id_PAGINA_CSV":""}`)
 		case r.URL.Path == "/paginascsv/cargar":
 			raw, _ := io.ReadAll(r.Body)
 			if !strings.Contains(string(raw), `"pagina_CVE":"CVE-BOPI-T1-20120402-00020345"`) {
@@ -430,7 +425,7 @@ func TestRetriesAndFailClosedStatuses(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			_, _ = io.WriteString(w, `{"id":1,"tomo":1}`)
+			_, _ = io.WriteString(w, liveLatestJSON)
 		}))
 		defer srv.Close()
 		c := newLoopbackClient(t, srv)
@@ -443,8 +438,8 @@ func TestRetriesAndFailClosedStatuses(t *testing.T) {
 	})
 }
 
-func TestTransientNetworkRetryAndNoRetryOnTLSOrGzip(t *testing.T) {
-	t.Run("GET transient network retried once", func(t *testing.T) {
+func TestNoRetryOnNetworkTLSOrGzip(t *testing.T) {
+	t.Run("GET does not retry network errors", func(t *testing.T) {
 		var calls atomic.Int32
 		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if calls.Add(1) == 1 {
@@ -453,16 +448,16 @@ func TestTransientNetworkRetryAndNoRetryOnTLSOrGzip(t *testing.T) {
 			return &http.Response{
 				StatusCode: 200,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"id":1,"tomo":1}`)),
+				Body:       io.NopCloser(strings.NewReader(liveLatestJSON)),
 				Request:    r,
 			}, nil
 		})}
 		c := NewClient(WithBaseURL("http://127.0.0.1:1"), WithHTTPClient(hc), WithRetryDelay(0))
-		if _, err := c.Latest(context.Background(), 1); err != nil {
-			t.Fatalf("Latest: %v", err)
+		if _, err := c.Latest(context.Background(), 1); err == nil {
+			t.Fatal("expected error")
 		}
-		if calls.Load() != 2 {
-			t.Fatalf("calls = %d, want 2", calls.Load())
+		if calls.Load() != 1 {
+			t.Fatalf("GET network error retried: calls = %d", calls.Load())
 		}
 	})
 
@@ -524,7 +519,7 @@ func (e *netOpError) Temporary() bool { return true }
 func TestRedirectGuard(t *testing.T) {
 	t.Run("cross-origin blocked", func(t *testing.T) {
 		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, `{"id":1,"tomo":1}`)
+			_, _ = io.WriteString(w, liveLatestJSON)
 		}))
 		defer other.Close()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -532,7 +527,7 @@ func TestRedirectGuard(t *testing.T) {
 		}))
 		defer srv.Close()
 		c := newLoopbackClient(t, srv)
-		if _, err := c.Latest(context.Background(), 1); err == nil {
+		if _, err := c.Latest(context.Background(), 1); err == nil || !strings.Contains(err.Error(), "cross-origin") {
 			t.Fatal("expected cross-origin redirect block")
 		}
 	})
@@ -543,11 +538,11 @@ func TestRedirectGuard(t *testing.T) {
 				http.Redirect(w, r, "/other?tomo=1", http.StatusFound)
 				return
 			}
-			_, _ = io.WriteString(w, `{"id":1,"tomo":1}`)
+			_, _ = io.WriteString(w, liveLatestJSON)
 		}))
 		defer srv.Close()
 		c := newLoopbackClient(t, srv)
-		if _, err := c.Latest(context.Background(), 1); err == nil {
+		if _, err := c.Latest(context.Background(), 1); err == nil || !strings.Contains(err.Error(), "API route") {
 			t.Fatal("expected path-changing redirect block")
 		}
 	})
@@ -558,11 +553,11 @@ func TestRedirectGuard(t *testing.T) {
 				http.Redirect(w, r, "/ultimasPublicaciones?tomo=1", http.StatusFound)
 				return
 			}
-			_, _ = io.WriteString(w, `{"id":1,"tomo":1}`)
+			_, _ = io.WriteString(w, strings.Replace(liveLatestJSON, `"tomo":1`, `"tomo":2`, 1))
 		}))
 		defer srv.Close()
 		c := newLoopbackClient(t, srv)
-		if _, err := c.Latest(context.Background(), 2); err == nil {
+		if _, err := c.Latest(context.Background(), 2); err == nil || !strings.Contains(err.Error(), "query parameters") {
 			t.Fatal("expected query-changing redirect block")
 		}
 	})
@@ -589,7 +584,7 @@ func TestBodyCapAndJSONValidation(t *testing.T) {
 		{"unpaired surrogate", `{"id":1,"fechaPublicacion":"\ud800","tomo":1}`},
 		{"case variant reserved", `{"ID":1,"tomo":1}`},
 		{"depth exceeded", strings.Repeat(`{"a":`, 40) + `1` + strings.Repeat(`}`, 40)},
-		{"trailing garbage", `{"id":1} x`},
+		{"trailing garbage", liveLatestJSON + ` x`},
 	}
 	for _, tc := range badBodies {
 		t.Run(tc.name, func(t *testing.T) {
@@ -598,8 +593,8 @@ func TestBodyCapAndJSONValidation(t *testing.T) {
 			}))
 			defer srv.Close()
 			c := newLoopbackClient(t, srv)
-			if _, err := c.Latest(context.Background(), 1); err == nil {
-				t.Fatalf("expected validation error for %s", tc.name)
+			if _, err := c.Latest(context.Background(), 1); err == nil || !strings.Contains(err.Error(), "JSON safety validation") {
+				t.Fatalf("expected JSON safety error for %s, got %v", tc.name, err)
 			}
 		})
 	}
@@ -646,7 +641,8 @@ func TestValidationFilters(t *testing.T) {
 		{Tomo: 1, Texto: "\u200b", Fin: 1},
 		{Tomo: 1, Texto: "x\u202e", Fin: 1},
 		{Tomo: 1, Fin: 1},
-		{Tomo: 1, Texto: "x", Inicio: 5, Fin: 2},
+		{Tomo: 1, Texto: "x", Inicio: -1, Fin: 2},
+		{Tomo: 1, Texto: "x", Fin: 0},
 		{Tomo: 1, Texto: "x", Fin: 201},
 		{Tomo: 1, Texto: "x", Fin: 1, Orden: 2},
 		{Tomo: 1, Viena: []string{""}, Fin: 1},

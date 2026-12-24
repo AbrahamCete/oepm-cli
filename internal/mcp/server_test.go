@@ -284,7 +284,7 @@ func TestToolsCallEndpointsAndPreIOValidation(t *testing.T) {
 	lines := append(handshake,
 		toolCall(10, "oepm_bopi_latest", `{"tomo":1}`),
 		toolCall(11, "oepm_bopi_by_date", `{"tomo":1,"fecha":"2026-12-23"}`),
-		toolCall(12, "oepm_bopi_search", `{"tomo":2,"denominacion":"bicicleta","fin":3,"viena":["01","02"]}`),
+		toolCall(12, "oepm_bopi_search", `{"tomo":1,"denominacion":"zara","fin":3,"viena":["01","02"]}`),
 		toolCall(13, "oepm_bopi_catalog", `{"tomo":1}`),
 		toolCall(14, "oepm_bopi_cve", `{"cve":"CVE-BOPI-T1-20120402-00020345"}`),
 	)
@@ -318,8 +318,8 @@ func TestToolsCallEndpointsAndPreIOValidation(t *testing.T) {
 	if len(fields) != 29 {
 		t.Fatalf("search payload fields = %d, want 29", len(fields))
 	}
-	if !strings.Contains(body, `"denominacionTexto":"bicicleta"`) {
-		t.Fatalf("Tomo 2 denominacion not mapped to denominacionTexto: %s", body)
+	if !strings.Contains(body, `"denominacion":"Contenga","denominacionTexto":"zara"`) {
+		t.Fatalf("denominacion sent without its operator: %s", body)
 	}
 	if string(fields["clasificacionViena"]) != `["01","02"]` {
 		t.Fatalf("clasificacionViena = %s", fields["clasificacionViena"])

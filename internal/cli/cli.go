@@ -14,7 +14,7 @@ import (
 	"github.com/AbrahamCete/oepm-cli/internal/safe"
 )
 
-const defaultCommandTimeout = 25 * time.Second
+const defaultCommandTimeout = oepm.DefaultTimeout
 
 // App encapsulates CLI dependencies for testable execution.
 type App struct {
@@ -68,7 +68,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "mcp":
 		return a.runMCP(ctx, rest)
 	default:
-		return writeError(ctx, a.Stderr, EffectiveHumanFlag(args), &oepm.ValidationError{Message: fmt.Sprintf("unknown command %q (run 'oepm help' for usage)", cmd)})
+		return writeError(ctx, a.Stderr, EffectiveHumanFlag(args), &oepm.ValidationError{Message: fmt.Sprintf("unknown command %s (run 'oepm help' for usage)", safe.QuoteInput(cmd))})
 	}
 }
 
@@ -83,11 +83,11 @@ func (a *App) runHelp(ctx context.Context, args []string) int {
 		return writeError(ctx, a.Stderr, EffectiveHumanFlag(args), &oepm.ValidationError{Message: "help accepts at most one command name"})
 	}
 	if strings.HasPrefix(args[0], "-") {
-		return writeError(ctx, a.Stderr, EffectiveHumanFlag(args), &oepm.ValidationError{Message: fmt.Sprintf("unknown flag %q for help", args[0])})
+		return writeError(ctx, a.Stderr, EffectiveHumanFlag(args), &oepm.ValidationError{Message: fmt.Sprintf("unknown flag %s for help", safe.QuoteInput(args[0]))})
 	}
 	text, ok := commandHelpText(args[0])
 	if !ok {
-		return writeError(ctx, a.Stderr, false, &oepm.ValidationError{Message: fmt.Sprintf("unknown help topic %q", args[0])})
+		return writeError(ctx, a.Stderr, false, &oepm.ValidationError{Message: fmt.Sprintf("unknown help topic %s", safe.QuoteInput(args[0]))})
 	}
 	if err := writeBytesContext(ctx, a.Stdout, []byte(text)); err != nil {
 		return writeError(ctx, a.Stderr, false, err)
@@ -255,25 +255,30 @@ func (a *App) runSearch(ctx context.Context, args []string) int {
 	var (
 		tomoStr, text, denominacion, titular, inventor, numSolicitud string
 		modalidad, capitulo, subcapitulo, niza, cip, vienaRaw        string
+		locarno, ley, fechaDesde, fechaHasta                         string
 		inicioStr, finStr, ordenStr                                  string
 		human                                                        bool
 		timeout                                                      time.Duration
 	)
 	fs.StringVar(&tomoStr, "tomo", "", "BOPI Tomo (1, 2, or 3)")
 	fs.StringVar(&text, "text", "", "free-text search term")
-	fs.StringVar(&denominacion, "denominacion", "", "title/denomination filter (Tomo 2 maps to denominacionTexto)")
+	fs.StringVar(&denominacion, "denominacion", "", "trademark name contains this text (Tomo 1 only)")
 	fs.StringVar(&titular, "titular", "", "applicant/titleholder filter")
-	fs.StringVar(&inventor, "inventor", "", "inventor filter")
+	fs.StringVar(&inventor, "inventor", "", "inventor filter (Tomo 2 only)")
 	fs.StringVar(&numSolicitud, "numero-solicitud", "", "application number filter")
 	fs.StringVar(&modalidad, "modalidad", "", "modality identifier")
 	fs.StringVar(&capitulo, "capitulo", "", "chapter identifier")
-	fs.StringVar(&subcapitulo, "subcapitulo", "", "subchapter identifier")
-	fs.StringVar(&niza, "niza", "", "Nice classification")
-	fs.StringVar(&cip, "cip", "", "IPC/CIP classification")
-	fs.StringVar(&vienaRaw, "viena", "", "comma-separated Vienna classification codes")
-	fs.StringVar(&inicioStr, "inicio", "0", "first result index (0..200)")
-	fs.StringVar(&finStr, "fin", strconv.Itoa(oepm.DefaultFin), "last result index (<=200)")
-	fs.StringVar(&ordenStr, "orden", "0", "sort order: 0 ascending, 1 descending")
+	fs.StringVar(&subcapitulo, "subcapitulo", "", "subchapter identifier (requires --capitulo)")
+	fs.StringVar(&niza, "niza", "", "Nice classification (Tomo 1 only)")
+	fs.StringVar(&cip, "cip", "", "IPC/CIP classification (Tomo 2 only)")
+	fs.StringVar(&vienaRaw, "viena", "", "comma-separated Vienna codes in compact digits, such as 260101 (Tomo 1 only)")
+	fs.StringVar(&locarno, "locarno", "", "Locarno classification (Tomo 3 only)")
+	fs.StringVar(&ley, "ley", "", "law identifier from 'oepm catalog --tomo 3' (Tomo 3 only)")
+	fs.StringVar(&fechaDesde, "fecha-desde", "", "earliest publication date, ISO YYYY-MM-DD")
+	fs.StringVar(&fechaHasta, "fecha-hasta", "", "latest publication date, ISO YYYY-MM-DD (requires --fecha-desde)")
+	fs.StringVar(&inicioStr, "inicio", "0", "row offset, starting at 0")
+	fs.StringVar(&finStr, "fin", strconv.Itoa(oepm.DefaultFin), "page size (1..200)")
+	fs.StringVar(&ordenStr, "orden", "0", "sort by publication date: 0 = newest first, 1 = oldest first")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 	valFlags := map[string]bool{
@@ -283,6 +288,8 @@ func (a *App) runSearch(ctx context.Context, args []string) int {
 		"--modalidad": true, "-modalidad": true, "--capitulo": true, "-capitulo": true,
 		"--subcapitulo": true, "-subcapitulo": true, "--niza": true, "-niza": true,
 		"--cip": true, "-cip": true, "--viena": true, "-viena": true,
+		"--locarno": true, "-locarno": true, "--ley": true, "-ley": true,
+		"--fecha-desde": true, "-fecha-desde": true, "--fecha-hasta": true, "-fecha-hasta": true,
 		"--inicio": true, "-inicio": true, "--fin": true, "-fin": true,
 		"--orden": true, "-orden": true, "--timeout": true, "-timeout": true,
 	}
@@ -338,6 +345,10 @@ func (a *App) runSearch(ctx context.Context, args []string) int {
 		Niza:            niza,
 		CIP:             cip,
 		Viena:           viena,
+		Locarno:         locarno,
+		Ley:             ley,
+		FechaDesde:      fechaDesde,
+		FechaHasta:      fechaHasta,
 		Inicio:          inicio,
 		Fin:             fin,
 		Orden:           orden,
@@ -593,7 +604,7 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]
 				flagArgs = append(flagArgs, tok)
 				continue
 			}
-			return nil, &oepm.ValidationError{Message: fmt.Sprintf("unknown flag %q", name)}
+			return nil, &oepm.ValidationError{Message: fmt.Sprintf("unknown flag %s", safe.QuoteInput(name))}
 		}
 		if boolFlags[tok] {
 			canon := canonicalFlagName(tok)
@@ -624,7 +635,7 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]
 			i++
 			continue
 		}
-		return nil, &oepm.ValidationError{Message: fmt.Sprintf("unknown flag %q", tok)}
+		return nil, &oepm.ValidationError{Message: fmt.Sprintf("unknown flag %s", safe.QuoteInput(tok))}
 	}
 
 	if err := fs.Parse(flagArgs); err != nil {
@@ -651,7 +662,7 @@ Commands:
 
 Common flags:
   --human            Terminal-safe human output with source attribution (default: JSON)
-  --timeout <dur>    Network and response-processing deadline (default: 25s)
+  --timeout <dur>    Network and response-processing deadline (default: 60s)
 
 Environment:
   OEPM_BASE_URL      Loopback-only local override for testing (http://localhost:<port>,
@@ -668,30 +679,63 @@ Exit codes:
   3  Publication or CVE not found
 `
 
+const searchHelpText = `Usage: oepm search --tomo <1|2|3> <filters> [--inicio 0] [--fin 20] [--orden 0|1] [--human] [--timeout 60s]
+Search BOPI annotations with the complete BusquedaAnotacionBody payload (POST /buscarAnotaciones).
+At least one filter is required.
+
+Filters for every Tomo:
+  --text <term>             Free text
+  --titular <text>          Applicant or titleholder
+  --numero-solicitud <id>   Application number
+  --modalidad <id>          Modality identifier (see 'oepm catalog')
+  --capitulo <id>           Chapter identifier (see 'oepm catalog')
+  --subcapitulo <id>        Subchapter identifier (requires --capitulo)
+  --fecha-desde <date>      Earliest publication date (YYYY-MM-DD)
+  --fecha-hasta <date>      Latest publication date (requires --fecha-desde)
+
+Tomo 1 only (trademarks):
+  --denominacion <text>     Trademark name contains this text
+  --niza <class>            Nice class
+  --viena <c1,c2>           Vienna codes in compact digits (260101, not 26.01.01)
+
+Tomo 2 only (inventions):
+  --inventor <text>         Inventor
+  --cip <class>             IPC/CIP class
+
+Tomo 3 only (designs):
+  --locarno <class>         Locarno class
+  --ley <id>                Law identifier (see 'oepm catalog --tomo 3')
+
+A filter used with another Tomo exits with code 2, because OEPM would ignore it and
+return unfiltered rows. OEPM has no title filter for Tomo 2 or 3.
+
+Paging and order:
+  --inicio <n>              Row offset, starting at 0
+  --fin <n>                 Page size, 1..200 (default 20); not an end index
+                            Next page: add --fin to --inicio
+  --orden <0|1>             0 = newest first (default), 1 = oldest first
+`
+
 func commandHelpText(cmd string) (string, bool) {
 	switch cmd {
 	case "latest":
-		return "Usage: oepm latest --tomo <1|2|3> [--human] [--timeout 25s]\n" +
+		return "Usage: oepm latest --tomo <1|2|3> [--human] [--timeout 60s]\n" +
 			"Fetch the latest BOPI publication metadata (GET /ultimasPublicaciones).\n", true
 	case "date":
-		return "Usage: oepm date --tomo <1|2|3> --fecha <YYYY-MM-DD> [--human] [--timeout 25s]\n" +
+		return "Usage: oepm date --tomo <1|2|3> --fecha <YYYY-MM-DD> [--human] [--timeout 60s]\n" +
 			"Fetch BOPI publication metadata for a date (GET /publicacionesBopiTomoYFecha).\n" +
-			"Input dates use ISO YYYY-MM-DD; the CLI formats them to OEPM's DD-MM-YYYY path.\n", true
+			"Input dates use ISO YYYY-MM-DD; the CLI formats them to OEPM's DD-MM-YYYY path.\n" +
+			"Exits with code 3 when no bulletin was published that day.\n", true
 	case "search":
-		return "Usage: oepm search --tomo <1|2|3> --text <term> [--denominacion <text>] [--titular <text>]\n" +
-			"       [--inventor <text>] [--numero-solicitud <id>] [--modalidad <id>] [--capitulo <id>]\n" +
-			"       [--subcapitulo <id>] [--niza <class>] [--cip <class>] [--viena <c1,c2>]\n" +
-			"       [--inicio 0] [--fin 20] [--orden 0|1] [--human] [--timeout 25s]\n" +
-			"Search BOPI annotations with the complete BusquedaAnotacionBody payload (POST /buscarAnotaciones).\n" +
-			"At least one filter is required; fin range: inicio..200 (default 20).\n" +
-			"Tomo 2 invention title searches map --denominacion to denominacionTexto.\n", true
+		return searchHelpText, true
 	case "catalog":
-		return "Usage: oepm catalog --tomo <1|2|3> [--human] [--timeout 25s]\n" +
+		return "Usage: oepm catalog --tomo <1|2|3> [--human] [--timeout 60s]\n" +
 			"List chapters, laws (Tomo 3), and modalities (capitulosTomo*/modalidadesTomo*/leyesTomo3).\n", true
 	case "cve":
-		return "Usage: oepm cve <CVE> [--human] [--timeout 25s]\n" +
-			"       oepm cve --cve <CVE> [--human] [--timeout 25s]\n" +
+		return "Usage: oepm cve <CVE> [--human] [--timeout 60s]\n" +
+			"       oepm cve --cve <CVE> [--human] [--timeout 60s]\n" +
 			"Verify a BOPI CVE (GET /buscarPublicacionesCve/<cve> + POST /paginascsv/cargar).\n" +
+			"Exits with code 3 when OEPM does not know the CVE.\n" +
 			"Expected format: CVE-BOPI-T<1|2|3>-<YYYYMMDD>-<8 digits>.\n", true
 	case "mcp":
 		return "Usage: oepm mcp\nRun the strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout (newline-delimited).\n", true
